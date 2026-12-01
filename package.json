@@ -1,0 +1,11 @@
+{
+  "name": "the-visitor-book",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@upstash/redis": "^1.34.0",
+    "@vercel/blob": "^2.0.0",
+    "nodemailer": "^7.0.0"
+  }
+}
