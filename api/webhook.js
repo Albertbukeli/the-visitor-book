@@ -1,16 +1,70 @@
 import { Redis } from "@upstash/redis";
 import nodemailer from "nodemailer";
-import { randomUUID } from "node:crypto";
+import {
+  randomUUID,
+  createHmac,
+  timingSafeEqual
+} from "node:crypto";
+
+export const config = {
+  api: {
+    bodyParser: false
+  }
+};
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed" });
+    return res.status(405).json({
+      error: "Method not allowed"
+    });
   }
 
   try {
-    const body = typeof req.body === "string"
-      ? JSON.parse(req.body)
-      : req.body;
+    const secret = process.env.ZIINA_WEBHOOK_SECRET;
+
+    if (!secret) {
+      throw new Error("Missing webhook secret");
+    }
+
+    const chunks = [];
+    let size = 0;
+
+    for await (const chunk of req) {
+      const buffer = Buffer.from(chunk);
+      size += buffer.length;
+
+      if (size > 1048576) {
+        return res.status(413).end();
+      }
+
+      chunks.push(buffer);
+    }
+
+    const rawBody = Buffer.concat(chunks);
+    const signature = req.headers["x-hmac-signature"];
+
+    if (
+      typeof signature !== "string" ||
+      !/^[a-fA-F0-9]{64}$/.test(signature)
+    ) {
+      return res.status(401).json({
+        error: "Invalid signature"
+      });
+    }
+
+    const expected = createHmac("sha256", secret)
+      .update(rawBody)
+      .digest();
+
+    const received = Buffer.from(signature, "hex");
+
+    if (!timingSafeEqual(expected, received)) {
+      return res.status(401).json({
+        error: "Invalid signature"
+      });
+    }
+
+    const body = JSON.parse(rawBody.toString("utf8"));
 
     if (body?.event !== "payment_intent.status.updated") {
       return res.status(200).json({ ignored: true });
@@ -19,7 +73,9 @@ export default async function handler(req, res) {
     const paymentId = body?.data?.id;
 
     if (typeof paymentId !== "string" || !paymentId) {
-      return res.status(400).json({ error: "Missing payment ID" });
+      return res.status(400).json({
+        error: "Missing payment ID"
+      });
     }
 
     const redis = new Redis({
@@ -37,7 +93,9 @@ export default async function handler(req, res) {
     const order = await redis.get(orderKey);
 
     if (!order || order.paymentId !== paymentId) {
-      return res.status(404).json({ error: "Order not found" });
+      return res.status(404).json({
+        error: "Order not found"
+      });
     }
 
     const verification = await fetch(
@@ -79,21 +137,40 @@ export default async function handler(req, res) {
     try {
       const current = await redis.get(orderKey);
 
-      if (current.status === "sent") {
+      if (!current || current.paymentId !== paymentId) {
+        throw new Error("Order unavailable");
+      }
+
+      if (
+        current.status === "sent" ||
+        current.status === "test_sent"
+      ) {
         return res.status(200).json({ alreadySent: true });
       }
 
-      if (current.test !== false) {
+      // Only test deliveries are enabled for now.
+      if (current.test !== true) {
+        throw new Error("Live delivery disabled");
+      }
+
+      const testEmail = String(
+        process.env.TEST_DELIVERY_EMAIL || ""
+      ).trim().toLowerCase();
+
+      const customerEmail = String(
+        current.email || ""
+      ).trim().toLowerCase();
+
+      if (!testEmail || customerEmail !== testEmail) {
         await redis.set(orderKey, {
           ...current,
           status: "test_completed"
         });
 
-        return res.status(200).json({ test: true });
-      }
-
-      if (payment.test !== false) {
-        throw new Error("Live payment not confirmed");
+        return res.status(200).json({
+          test: true,
+          delivery: false
+        });
       }
 
       const bookUrl = new URL(process.env.BOOK_BLOB_URL);
@@ -101,7 +178,9 @@ export default async function handler(req, res) {
 
       if (
         bookUrl.protocol !== "https:" ||
-        !bookUrl.hostname.endsWith(".private.blob.vercel-storage.com")
+        !bookUrl.hostname.endsWith(
+          ".private.blob.vercel-storage.com"
+        )
       ) {
         throw new Error("Invalid book URL");
       }
@@ -119,6 +198,10 @@ export default async function handler(req, res) {
 
       const pdf = Buffer.from(await file.arrayBuffer());
 
+      if (pdf.subarray(0, 5).toString() !== "%PDF-") {
+        throw new Error("Invalid PDF file");
+      }
+
       const transporter = nodemailer.createTransport({
         service: "gmail",
         auth: {
@@ -131,8 +214,8 @@ export default async function handler(req, res) {
 
       await transporter.sendMail({
         from: `"Albert Bucheli" <${process.env.GMAIL_USER}>`,
-        to: current.email,
-        subject: "Your copy of THE VISITOR",
+        to: testEmail,
+        subject: "[TEST] Your copy of THE VISITOR",
         text: "Thank you for purchasing THE VISITOR by Albert Bucheli. Your ebook is attached. Enjoy reading!",
         attachments: [
           {
@@ -145,11 +228,14 @@ export default async function handler(req, res) {
 
       await redis.set(orderKey, {
         ...current,
-        status: "sent",
+        status: "test_sent",
         sentAt: new Date().toISOString()
       });
 
-      return res.status(200).json({ success: true });
+      return res.status(200).json({
+        success: true,
+        test: true
+      });
 
     } finally {
       await redis.eval(
@@ -161,6 +247,7 @@ export default async function handler(req, res) {
 
   } catch (error) {
     console.error("Webhook processing failed");
+
     return res.status(500).json({
       error: "Unable to process payment"
     });
