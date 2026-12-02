@@ -246,8 +246,25 @@ export default async function handler(req, res) {
     }
 
   } catch (error) {
-    console.error("Webhook processing failed");
+    const safeMessages = [
+  "Missing webhook secret",
+  "Payment verification failed",
+  "Order unavailable",
+  "Live delivery disabled",
+  "Invalid book URL",
+  "Invalid URL",
+  "Book unavailable",
+  "Invalid PDF file"
+];
 
+console.error("Webhook processing failed", {
+  name: error?.name,
+  reason: safeMessages.includes(error?.message)
+    ? error.message
+    : "Unexpected error",
+  code: error?.code,
+  responseCode: error?.responseCode
+});
     return res.status(500).json({
       error: "Unable to process payment"
     });
