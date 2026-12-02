@@ -1,4 +1,5 @@
 import { Redis } from "@upstash/redis";
+import { get } from "@vercel/blob";
 import nodemailer from "nodemailer";
 import {
   randomUUID,
@@ -185,18 +186,17 @@ export default async function handler(req, res) {
         throw new Error("Invalid book URL");
       }
 
-      const file = await fetch(bookUrl, {
-        headers: {
-          Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`
-        },
-        redirect: "error"
-      });
+      const file = await get(bookUrl.toString(), {
+  access: "private"
+});
 
-      if (!file.ok) {
-        throw new Error("Book unavailable");
-      }
+if (!file || file.statusCode !== 200 || !file.stream) {
+  throw new Error("Book unavailable");
+}
 
-      const pdf = Buffer.from(await file.arrayBuffer());
+const pdf = Buffer.from(
+  await new Response(file.stream).arrayBuffer()
+);
 
       if (pdf.subarray(0, 5).toString() !== "%PDF-") {
         throw new Error("Invalid PDF file");
